@@ -191,6 +191,19 @@ While in there, add the two missing lifecycle records so codex matches Claude:
 Both new records need only `{type, queued_id, timestamp}` — the content is
 already in the enqueue record and re-emitting it invites the two to disagree.
 
+> **Companion: the action side.** This document is the *observation* side —
+> reading what happened to a queued message. There is a companion *action* side
+> shipped alongside it: an external, race-free **interrupt-and-flush trigger**.
+> A watcher appends `{"target_turn_id": "<id>"}` to
+> `$CODEX_HOME/shoulder_tap_atomic.jsonl`, and codex — if that turn id still
+> matches the live turn and steers are parked — runs the same Esc flush that
+> merges the parked steers into one committed turn (each resolving to
+> `queued_committed` here). It is ABA-gated on the turn id and atomic; the
+> contract is in
+> [VERSION-AGNOSTIC-SEMANTIC-SPECIFICATIONS.md](../VERSION-AGNOSTIC-SEMANTIC-SPECIFICATIONS.md)
+> §6, and the design reasoning in the minds workspace's
+> `docs/design/shoulder_tap_atomic.md`.
+
 **Do not put these in the rollout.** That was settled in
 [spec-queued-transcript.md](spec-queued-transcript.md) §4: the rollout is written
 by core, the TUI reaches core through the in-process app-server, and appending a

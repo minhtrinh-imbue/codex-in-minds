@@ -1174,6 +1174,383 @@ index 38f79b8..09bbdc6 100644
  dependencies = [
   "anyhow",
   "codex-login",
+diff --git a/codex-rs/tui/src/app.rs b/codex-rs/tui/src/app.rs
+index c70d1ea..159fd59 100644
+--- a/codex-rs/tui/src/app.rs
++++ b/codex-rs/tui/src/app.rs
+@@ -219,6 +219,7 @@ mod replay_filter;
+ mod resize_reflow;
+ mod safety_buffering;
+ mod session_lifecycle;
++pub(crate) mod shoulder_tap_atomic;
+ mod side;
+ mod startup_prompts;
+ mod thread_events;
+@@ -1016,6 +1017,12 @@ impl App {
+             .maybe_prompt_windows_sandbox_enable(should_prompt_windows_sandbox_nux_at_startup);
+ 
+         let file_search = FileSearchManager::new(config.cwd.to_path_buf(), app_event_tx.clone());
++        // Tail `$CODEX_HOME/shoulder_tap_atomic.jsonl` for external atomic
++        // shoulder-tap intents and post them into the main loop.
++        shoulder_tap_atomic::spawn_shoulder_tap_watcher(
++            config.codex_home.to_path_buf(),
++            app_event_tx.app_event_tx.clone(),
++        );
+         let runtime_keymap = RuntimeKeymap::from_config(&config.tui_keymap).map_err(|err| {
+             color_eyre::eyre::eyre!(
+                 "Invalid `tui.keymap` configuration: {err}\n\
+diff --git a/codex-rs/tui/src/app/event_dispatch.rs b/codex-rs/tui/src/app/event_dispatch.rs
+index b8b1bce..cbfa4ce 100644
+--- a/codex-rs/tui/src/app/event_dispatch.rs
++++ b/codex-rs/tui/src/app/event_dispatch.rs
+@@ -494,6 +494,9 @@ impl App {
+             AppEvent::SubmitThreadOp { thread_id, op } => {
+                 self.submit_thread_op(app_server, thread_id, op).await?;
+             }
++            AppEvent::ShoulderTapAtomic { target_turn_id } => {
++                self.handle_shoulder_tap_atomic(target_turn_id).await;
++            }
+             AppEvent::ThreadHistoryEntryResponse { thread_id, event } => {
+                 self.enqueue_thread_history_entry_response(thread_id, event)
+                     .await?;
+diff --git a/codex-rs/tui/src/app/shoulder_tap_atomic.rs b/codex-rs/tui/src/app/shoulder_tap_atomic.rs
+new file mode 100644
+index 0000000..71e1f54
+--- /dev/null
++++ b/codex-rs/tui/src/app/shoulder_tap_atomic.rs
+@@ -0,0 +1,332 @@
++//! Action-side atomic shoulder-tap: an external, race-free trigger for the
++//! Esc-style interrupt-and-flush of parked steers, gated on a turn id.
++//!
++//! # Why this exists
++//!
++//! Today codex only merges parked steers into one fresh committed turn when the
++//! user presses the interrupt key (Esc) in the TUI (see
++//! `chatwidget/interaction.rs`). An external observer (Minds) that watches an
++//! agent mid-turn has no race-free way to ask for that same flush: a naive
++//! "is it running? then interrupt" is a non-atomic cross-process
++//! read-modify-write, and codex's Esc opcode is state-aliased (interrupt while
++//! running, backtrack while idle), so a stale poke can run the wrong
++//! instruction. See `docs/design/shoulder_tap_atomic.md`.
++//!
++//! # The mechanism
++//!
++//! An observer appends one JSON object per line to
++//! `$CODEX_HOME/shoulder_tap_atomic.jsonl`:
++//!
++//! ```json
++//! {"target_turn_id": "<id>"}
++//! ```
++//!
++//! carrying the turn id it observed running (the same id codex writes to the
++//! rollout as `TurnStartedEvent.turn_id`, which is exactly the id the TUI's
++//! event store caches as the active turn id -- so no separate state file is
++//! needed). A background thread tails the file and posts an
++//! [`AppEvent::ShoulderTapAtomic`] to the main loop for each new well-formed
++//! line. The main loop, on its single serial event stage, reads the live turn
++//! id and -- with no `.await` in between -- compares it against the target and,
++//! on a match with a running turn and parked steers, runs the same
++//! interrupt-and-flush the Esc keypress runs. The compare-and-trigger being
++//! synchronous is the whole atomicity guarantee (Invariant A + B in the design
++//! doc): no turn-lifecycle event can interleave between the read and the act.
++//!
++//! Malformed lines are skipped and a failed read never panics.
++
++use std::io::Read;
++use std::io::Seek;
++use std::io::SeekFrom;
++use std::path::Path;
++use std::path::PathBuf;
++use std::time::Duration;
++
++use tokio::sync::mpsc::UnboundedSender;
++
++use super::*;
++use crate::app_event::AppEvent;
++
++/// File under `$CODEX_HOME` an external observer appends intents to.
++pub(crate) const SHOULDER_TAP_ATOMIC_FILENAME: &str = "shoulder_tap_atomic.jsonl";
++
++/// How often the watcher thread polls the control file for new lines.
++const POLL_INTERVAL: Duration = Duration::from_millis(150);
++
++/// Outcome of the ABA-gated compare-and-trigger. Pure; no side effects.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) enum ShoulderTapDecision {
++    /// The observed turn is still live with parked steers: run the flush.
++    Flush,
++    /// Do nothing; the steers ride the next turn on their own.
++    Ignore(ShoulderTapIgnoreReason),
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) enum ShoulderTapIgnoreReason {
++    /// No turn is running (idle), so there is nothing to interrupt.
++    NoTurnRunning,
++    /// A turn is running, but it is not the turn the observer targeted (ABA).
++    TurnIdMismatch,
++    /// The targeted turn is live but nothing is parked to flush.
++    NoPendingSteers,
++}
++
++/// Decide whether an external shoulder-tap should trigger the interrupt-and-flush.
++///
++/// This is the ABA-safe compare stage, kept pure so it is unit-testable without a
++/// live event loop. The caller MUST invoke it with a freshly read `current_turn_id`
++/// and act on the result with no `.await` in between, so the compare and the
++/// trigger happen in one indivisible step on the main loop.
++pub(crate) fn decide_shoulder_tap(
++    current_turn_id: Option<&str>,
++    target_turn_id: &str,
++    task_running: bool,
++    has_pending_steers: bool,
++) -> ShoulderTapDecision {
++    match current_turn_id {
++        None => ShoulderTapDecision::Ignore(ShoulderTapIgnoreReason::NoTurnRunning),
++        Some(id) if id != target_turn_id => {
++            ShoulderTapDecision::Ignore(ShoulderTapIgnoreReason::TurnIdMismatch)
++        }
++        Some(_) if !task_running => {
++            ShoulderTapDecision::Ignore(ShoulderTapIgnoreReason::NoTurnRunning)
++        }
++        Some(_) if !has_pending_steers => {
++            ShoulderTapDecision::Ignore(ShoulderTapIgnoreReason::NoPendingSteers)
++        }
++        Some(_) => ShoulderTapDecision::Flush,
++    }
++}
++
++/// Parse one control line into its target turn id.
++///
++/// Returns the non-empty `target_turn_id` from a well-formed
++/// `{"target_turn_id": "<id>"}` object, or `None` for a blank or malformed line.
++/// A malformed line is skipped, never fatal.
++pub(crate) fn parse_control_line(line: &str) -> Option<String> {
++    let line = line.trim();
++    if line.is_empty() {
++        return None;
++    }
++    let value: serde_json::Value = serde_json::from_str(line).ok()?;
++    let target = value.get("target_turn_id")?.as_str()?;
++    if target.is_empty() {
++        return None;
++    }
++    Some(target.to_string())
++}
++
++/// Spawn the background thread that tails the control file and posts one
++/// [`AppEvent::ShoulderTapAtomic`] per new well-formed line.
++///
++/// Std-only: a plain OS thread polling on an interval, tracking a byte offset so
++/// it only ever forwards freshly appended lines. A missing file is tolerated
++/// (nothing to do yet); a read error is logged and retried; the thread exits
++/// when the app-event receiver is gone (app shutdown).
++pub(crate) fn spawn_shoulder_tap_watcher(codex_home: PathBuf, tx: UnboundedSender<AppEvent>) {
++    std::thread::spawn(move || {
++        let path = codex_home.join(SHOULDER_TAP_ATOMIC_FILENAME);
++        let mut offset: u64 = 0;
++        let mut carry = String::new();
++        loop {
++            match read_new_lines(&path, &mut offset, &mut carry) {
++                Ok(lines) => {
++                    for line in lines {
++                        let Some(target_turn_id) = parse_control_line(&line) else {
++                            continue;
++                        };
++                        if tx
++                            .send(AppEvent::ShoulderTapAtomic { target_turn_id })
++                            .is_err()
++                        {
++                            // Receiver dropped: the app is shutting down.
++                            return;
++                        }
++                    }
++                }
++                Err(err) => {
++                    tracing::warn!("shoulder-tap watcher read failed: {err}");
++                }
++            }
++            std::thread::sleep(POLL_INTERVAL);
++        }
++    });
++}
++
++/// Read any bytes appended past `offset`, returning the complete newline-terminated
++/// lines they contain. `carry` holds a trailing partial line across polls so a
++/// line split by a concurrent write is only emitted once whole. A truncated or
++/// rotated file (length below the tracked offset) restarts from the top.
++fn read_new_lines(
++    path: &Path,
++    offset: &mut u64,
++    carry: &mut String,
++) -> std::io::Result<Vec<String>> {
++    let mut file = match std::fs::File::open(path) {
++        Ok(file) => file,
++        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
++        Err(err) => return Err(err),
++    };
++    let len = file.metadata()?.len();
++    if len < *offset {
++        *offset = 0;
++        carry.clear();
++    }
++    if len == *offset {
++        return Ok(Vec::new());
++    }
++    file.seek(SeekFrom::Start(*offset))?;
++    let mut buf = String::new();
++    let read = file.take(len - *offset).read_to_string(&mut buf)?;
++    *offset += read as u64;
++    carry.push_str(&buf);
++
++    let mut lines = Vec::new();
++    while let Some(idx) = carry.find('\n') {
++        let line: String = carry.drain(..=idx).collect();
++        lines.push(line);
++    }
++    Ok(lines)
++}
++
++impl App {
++    /// Handle one external atomic shoulder-tap intent.
++    ///
++    /// CRITICAL: there is no `.await` between reading the live turn id
++    /// (`active_turn_id_for_thread`) and triggering the flush. The read, the
++    /// pure decision, and the trigger all happen synchronously so no
++    /// turn-lifecycle event can interleave -- this is the atomicity guarantee.
++    pub(super) async fn handle_shoulder_tap_atomic(&mut self, target_turn_id: String) {
++        let Some(thread_id) = self.current_displayed_thread_id() else {
++            return;
++        };
++        // The single `.await`: read the live turn id for the visible thread.
++        let current_turn_id = self.active_turn_id_for_thread(thread_id).await;
++        // Everything below is synchronous -- no event can interleave here.
++        let decision = decide_shoulder_tap(
++            current_turn_id.as_deref(),
++            &target_turn_id,
++            self.chat_widget.is_task_running(),
++            self.chat_widget.has_pending_steers(),
++        );
++        match decision {
++            ShoulderTapDecision::Flush => self.chat_widget.trigger_shoulder_tap_flush(),
++            ShoulderTapDecision::Ignore(reason) => {
++                tracing::debug!(
++                    target_turn_id = %target_turn_id,
++                    "atomic shoulder-tap ignored: {reason:?}"
++                );
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn minds_shoulder_tap_atomic_flush_decision_when_turn_matches() {
++        assert_eq!(
++            decide_shoulder_tap(
++                Some("turn-1"),
++                "turn-1",
++                /*task_running*/ true,
++                /*has_pending_steers*/ true,
++            ),
++            ShoulderTapDecision::Flush
++        );
++    }
++
++    #[test]
++    fn minds_shoulder_tap_atomic_ignores_mismatched_turn() {
++        assert_eq!(
++            decide_shoulder_tap(
++                Some("turn-2"),
++                "turn-1",
++                /*task_running*/ true,
++                /*has_pending_steers*/ true,
++            ),
++            ShoulderTapDecision::Ignore(ShoulderTapIgnoreReason::TurnIdMismatch)
++        );
++    }
++
++    #[test]
++    fn minds_shoulder_tap_atomic_noop_when_idle() {
++        // No live turn at all.
++        assert_eq!(
++            decide_shoulder_tap(
++                None, "turn-1", /*task_running*/ false, /*has_pending_steers*/ false,
++            ),
++            ShoulderTapDecision::Ignore(ShoulderTapIgnoreReason::NoTurnRunning)
++        );
++        // Matching turn but nothing parked to flush.
++        assert_eq!(
++            decide_shoulder_tap(
++                Some("turn-1"),
++                "turn-1",
++                /*task_running*/ true,
++                /*has_pending_steers*/ false,
++            ),
++            ShoulderTapDecision::Ignore(ShoulderTapIgnoreReason::NoPendingSteers)
++        );
++    }
++
++    #[test]
++    fn minds_shoulder_tap_atomic_control_line_parses() {
++        assert_eq!(
++            parse_control_line(r#"{"target_turn_id": "turn-1"}"#),
++            Some("turn-1".to_string())
++        );
++        // Extra fields are tolerated.
++        assert_eq!(
++            parse_control_line(r#"{"target_turn_id":"turn-9","note":"x"}"#),
++            Some("turn-9".to_string())
++        );
++        // Malformed / empty lines are rejected without panic.
++        assert_eq!(parse_control_line(""), None);
++        assert_eq!(parse_control_line("   "), None);
++        assert_eq!(parse_control_line("not json"), None);
++        assert_eq!(parse_control_line(r#"{"target_turn_id": ""}"#), None);
++        assert_eq!(parse_control_line(r#"{"other": "turn-1"}"#), None);
++        assert_eq!(parse_control_line(r#"{"target_turn_id": 7}"#), None);
++    }
++
++    #[test]
++    fn minds_shoulder_tap_atomic_watcher_reads_only_new_whole_lines() {
++        let dir = tempfile::tempdir().expect("tempdir");
++        let path = dir.path().join(SHOULDER_TAP_ATOMIC_FILENAME);
++        let mut offset: u64 = 0;
++        let mut carry = String::new();
++
++        // Missing file: nothing to read, no panic.
++        assert!(
++            read_new_lines(&path, &mut offset, &mut carry)
++                .expect("missing file tolerated")
++                .is_empty()
++        );
++
++        std::fs::write(&path, "{\"target_turn_id\":\"turn-1\"}\n").expect("write");
++        let lines = read_new_lines(&path, &mut offset, &mut carry).expect("read");
++        assert_eq!(lines.len(), 1);
++        assert_eq!(parse_control_line(&lines[0]), Some("turn-1".to_string()));
++
++        // A partial line is held back until its newline arrives.
++        std::fs::write(&path, "{\"target_turn_id\":\"turn-1\"}\n{\"target_turn")
++            .expect("append partial");
++        assert!(
++            read_new_lines(&path, &mut offset, &mut carry)
++                .expect("read partial")
++                .is_empty()
++        );
++        std::fs::write(
++            &path,
++            "{\"target_turn_id\":\"turn-1\"}\n{\"target_turn_id\":\"turn-2\"}\n",
++        )
++        .expect("complete line");
++        let lines = read_new_lines(&path, &mut offset, &mut carry).expect("read rest");
++        assert_eq!(lines.len(), 1);
++        assert_eq!(parse_control_line(&lines[0]), Some("turn-2".to_string()));
++    }
++}
 diff --git a/codex-rs/tui/src/app/thread_routing.rs b/codex-rs/tui/src/app/thread_routing.rs
 index a87d2b5..60efd8b 100644
 --- a/codex-rs/tui/src/app/thread_routing.rs
@@ -1240,6 +1617,29 @@ index fef3fbb..3a664e3 100644
          }
      }
  
+diff --git a/codex-rs/tui/src/app_event.rs b/codex-rs/tui/src/app_event.rs
+index 4f73195..5951b9f 100644
+--- a/codex-rs/tui/src/app_event.rs
++++ b/codex-rs/tui/src/app_event.rs
+@@ -308,6 +308,18 @@ pub(crate) enum AppEvent {
+     /// bubbling channels through layers of widgets.
+     CodexOp(AppCommand),
+ 
++    /// External, ABA-gated atomic shoulder-tap intent read from
++    /// `$CODEX_HOME/shoulder_tap_atomic.jsonl` by the watcher thread.
++    ///
++    /// Carries no message payload: the user's messages are already parked in
++    /// codex's steer queue. If `target_turn_id` still matches the live turn and
++    /// steers are parked, the main loop runs the same interrupt-and-flush the
++    /// Esc keypress runs, merging the steers into one committed turn. Otherwise
++    /// it is a no-op.
++    ShoulderTapAtomic {
++        target_turn_id: String,
++    },
++
+     /// Approve one retry of a recent auto-review denial selected in the TUI.
+     ApproveRecentAutoReviewDenial {
+         thread_id: ThreadId,
 diff --git a/codex-rs/tui/src/app_server_session.rs b/codex-rs/tui/src/app_server_session.rs
 index 81b3869..1be2071 100644
 --- a/codex-rs/tui/src/app_server_session.rs
@@ -1515,7 +1915,7 @@ index f613e5e..3509dce 100644
      fn plan_command_hidden_when_collaboration_modes_disabled() {
          let mut popup = CommandPopup::new(CommandPopupFlags::default(), Vec::new());
 diff --git a/codex-rs/tui/src/bottom_pane/slash_commands.rs b/codex-rs/tui/src/bottom_pane/slash_commands.rs
-index 6ca1ba9..304884c 100644
+index 6ca1ba9..ec44db5 100644
 --- a/codex-rs/tui/src/bottom_pane/slash_commands.rs
 +++ b/codex-rs/tui/src/bottom_pane/slash_commands.rs
 @@ -34,7 +34,9 @@ impl SlashCommandItem {
@@ -1529,7 +1929,7 @@ index 6ca1ba9..304884c 100644
          }
      }
  
-@@ -66,10 +68,80 @@ pub(crate) struct BuiltinCommandFlags {
+@@ -66,10 +68,77 @@ pub(crate) struct BuiltinCommandFlags {
      pub(crate) side_conversation_active: bool,
  }
  
@@ -1539,9 +1939,8 @@ index 6ca1ba9..304884c 100644
 +/// composer interprets input. Minds follows a session by reading its transcript,
 +/// so a command that swaps the thread out from under it leaves that view
 +/// describing a conversation the user is no longer in. Aliases are listed
-+/// alongside their primary (`quit`/`exit`, `btw`/`side`, `subagents`/`agent`)
-+/// because each is a distinct variant and blocking only one leaves the other
-+/// reachable.
++/// alongside their primary (`quit`/`exit`, `btw`/`side`) because each is a
++/// distinct variant and blocking only one leaves the other reachable.
 +///
 +/// This is a predictability measure, not a containment boundary: Ctrl-C and
 +/// Ctrl-D still exit the TUI.
@@ -1554,8 +1953,6 @@ index 6ca1ba9..304884c 100644
 +    SlashCommand::Resume,
 +    SlashCommand::Side,
 +    SlashCommand::Btw,
-+    SlashCommand::Agent,
-+    SlashCommand::MultiAgents,
 +    SlashCommand::Exit,
 +    SlashCommand::Quit,
 +    SlashCommand::Keymap,
@@ -1610,7 +2007,7 @@ index 6ca1ba9..304884c 100644
          .filter(|(_, cmd)| flags.allow_elevate_sandbox || *cmd != SlashCommand::ElevateSandbox)
          .filter(|(_, cmd)| flags.collaboration_modes_enabled || *cmd != SlashCommand::Plan)
          .filter(|(_, cmd)| flags.connectors_enabled || *cmd != SlashCommand::Apps)
-@@ -158,6 +230,7 @@ pub(crate) fn has_slash_command_prefix(
+@@ -158,6 +227,7 @@ pub(crate) fn has_slash_command_prefix(
  
  #[cfg(test)]
  mod tests {
@@ -1618,7 +2015,7 @@ index 6ca1ba9..304884c 100644
      use super::*;
      use pretty_assertions::assert_eq;
      use std::slice::from_ref;
-@@ -182,6 +255,9 @@ mod tests {
+@@ -182,6 +252,9 @@ mod tests {
          assert_eq!(cmd, Some(SlashCommand::DebugConfig));
      }
  
@@ -1628,7 +2025,7 @@ index 6ca1ba9..304884c 100644
      #[test]
      fn clear_command_resolves_for_dispatch() {
          assert_eq!(
-@@ -190,6 +266,48 @@ mod tests {
+@@ -190,6 +263,53 @@ mod tests {
          );
      }
  
@@ -1650,7 +2047,12 @@ index 6ca1ba9..304884c 100644
 +    #[test]
 +    fn minds_allowed_commands_still_resolve() {
 +        with_minds_lockdown(|| {
-+            for name in ["model", "status", "diff", "compact", "review"] {
++            // `agent`/`subagents` are deliberately NOT blocked: the subagent
++            // feature stays available. Their presence here catches a regression
++            // that re-adds them to the blocklist.
++            for name in [
++                "model", "status", "diff", "compact", "review", "agent", "subagents",
++            ] {
 +                assert!(
 +                    find_builtin_command(name, all_enabled_flags()).is_some(),
 +                    "/{name} should still be available"
@@ -1664,7 +2066,7 @@ index 6ca1ba9..304884c 100644
 +    #[test]
 +    fn minds_blocked_command_aliases_do_not_resolve() {
 +        with_minds_lockdown(|| {
-+            for name in ["quit", "exit", "btw", "side", "subagents", "agent", "new"] {
++            for name in ["quit", "exit", "btw", "side", "new"] {
 +                assert_eq!(
 +                    find_builtin_command(name, all_enabled_flags()),
 +                    None,
@@ -1857,6 +2259,43 @@ index 830cd3e..51d7837 100644
              self.input_queue.pending_steers.push_back(pending_steer);
              self.transcript.saw_plan_item_this_turn = false;
              self.refresh_pending_input_preview();
+diff --git a/codex-rs/tui/src/chatwidget/interaction.rs b/codex-rs/tui/src/chatwidget/interaction.rs
+index c59a818..b5fd6d4 100644
+--- a/codex-rs/tui/src/chatwidget/interaction.rs
++++ b/codex-rs/tui/src/chatwidget/interaction.rs
+@@ -237,6 +237,32 @@ impl ChatWidget {
+         self.bottom_pane.no_modal_or_popup_active()
+     }
+ 
++    /// True while a cancellable turn is running (mirrors the Esc-flush guard).
++    pub(crate) fn is_task_running(&self) -> bool {
++        self.bottom_pane.is_task_running()
++    }
++
++    /// True when at least one steer is parked in the mid-turn queue.
++    pub(crate) fn has_pending_steers(&self) -> bool {
++        !self.input_queue.pending_steers.is_empty()
++    }
++
++    /// External atomic shoulder-tap flush.
++    ///
++    /// Runs the exact interrupt-and-flush sequence the Esc keypress runs (see
++    /// `handle_key_event` above): mark the parked steers to be resubmitted as one
++    /// merged committed turn, then submit `Op::Interrupt`. The caller
++    /// (`App::handle_shoulder_tap_atomic`) has already verified the ABA turn-id
++    /// gate synchronously, so this only performs the action.
++    pub(crate) fn trigger_shoulder_tap_flush(&mut self) {
++        self.input_queue.submit_pending_steers_after_interrupt = true;
++        if self.submit_op(AppCommand::interrupt()) {
++            self.pause_active_goal_for_interrupt();
++        } else {
++            self.input_queue.submit_pending_steers_after_interrupt = false;
++        }
++    }
++
+     pub(crate) fn can_launch_external_editor(&self) -> bool {
+         self.bottom_pane.can_launch_external_editor()
+     }
 diff --git a/codex-rs/tui/src/chatwidget/model_popups.rs b/codex-rs/tui/src/chatwidget/model_popups.rs
 index c8ace98..4314d6b 100644
 --- a/codex-rs/tui/src/chatwidget/model_popups.rs
@@ -2495,10 +2934,10 @@ index f466978..1c408a5 100644
  
 diff --git a/codex-rs/tui/src/chatwidget/tests/minds_queue_ledger.rs b/codex-rs/tui/src/chatwidget/tests/minds_queue_ledger.rs
 new file mode 100644
-index 0000000..9a3401b
+index 0000000..4e3e0d2
 --- /dev/null
 +++ b/codex-rs/tui/src/chatwidget/tests/minds_queue_ledger.rs
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,154 @@
 +//! Integration checks for the queued-input ledger emit sites: a mid-turn
 +//! submit writes `queued_input` and threads the same id into the turn's
 +//! `client_user_message_id`; an interrupt resolves parked steers to
@@ -2582,6 +3021,51 @@ index 0000000..9a3401b
 +            .collect();
 +        assert_eq!(resolutions, vec![expected.to_string()], "flush={flush}");
 +    }
++}
++
++/// The action-side atomic shoulder-tap: when the observed turn id still matches
++/// the live turn and a steer is parked, the pure decision is `Flush`, and
++/// running the interrupt-and-flush it triggers resolves that steer to
++/// `queued_committed` -- exactly like the Esc keypress.
++#[tokio::test]
++async fn minds_shoulder_tap_atomic_flushes_when_turn_matches() {
++    use crate::app::shoulder_tap_atomic::ShoulderTapDecision;
++    use crate::app::shoulder_tap_atomic::decide_shoulder_tap;
++
++    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
++    let codex_home = tempfile::tempdir().expect("tempdir");
++    chat.config.codex_home =
++        AbsolutePathBuf::try_from(codex_home.path().to_path_buf()).expect("absolute");
++    chat.thread_id = Some(ThreadId::new());
++    chat.on_task_started();
++
++    let mut steer = pending_steer("parked text");
++    steer.queued_id = Some("tap-under-test".to_string());
++    chat.input_queue.pending_steers.push_back(steer);
++
++    // The ABA gate: matching live turn id + running turn + a parked steer flush.
++    assert_eq!(
++        decide_shoulder_tap(
++            Some("live-turn"),
++            "live-turn",
++            chat.is_task_running(),
++            chat.has_pending_steers(),
++        ),
++        ShoulderTapDecision::Flush
++    );
++
++    // Acting on that decision runs the same interrupt-and-flush the Esc path
++    // runs: mark for resubmission, then resolve the parked steer as committed.
++    chat.trigger_shoulder_tap_flush();
++    assert!(chat.input_queue.submit_pending_steers_after_interrupt);
++    chat.on_interrupted_turn(TurnAbortReason::Interrupted);
++
++    let resolutions: Vec<String> = ledger_records(codex_home.path())
++        .into_iter()
++        .filter(|record| record["queued_id"] == "tap-under-test")
++        .map(|record| record["type"].as_str().expect("type").to_string())
++        .collect();
++    assert_eq!(resolutions, vec!["queued_committed".to_string()]);
 +}
 +
 +#[tokio::test]

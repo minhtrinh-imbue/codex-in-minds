@@ -77,17 +77,21 @@ Before this, `/fast on` failed the same way `/model gpt-5.4 high` did.
 
 ## 3. Session-reshaping commands are withheld
 
-`/new` `/clear` `/fork` `/archive` `/delete` `/resume` `/side` `/btw` `/agent`
-`/subagents` `/exit` `/quit` `/keymap` `/vim` `/experimental` `/plan`
+`/new` `/clear` `/fork` `/archive` `/delete` `/resume` `/side` `/btw` `/exit`
+`/quit` `/keymap` `/vim` `/experimental` `/plan`
 
 Each either starts, switches, or destroys a thread, or changes how the composer
 reads input. Minds follows a session by reading its transcript, so a command
 that swaps the thread out from under it leaves that view describing a
 conversation the user is no longer in.
 
+The subagent commands (`/agent` and its alias `/subagents`) are **not** withheld:
+switching among the agents in a session is part of the flow Minds supports, so
+they resolve and stay visible like any other command.
+
 Aliases are blocked alongside their primaries — `/quit` with `/exit`, `/btw`
-with `/side`, `/subagents` with `/agent` — because each is a separate command
-and blocking one leaves the other reachable.
+with `/side` — because each is a separate command and blocking one leaves the
+other reachable.
 
 > This is a predictability measure, **not a containment boundary.** `Ctrl-C` and
 > `Ctrl-D` still exit the TUI.
@@ -171,6 +175,66 @@ the launch values, not what changed mid-session.
   the tier appears as its raw request value, e.g. `"priority"`).
 - The write is best-effort: a settings refresh must never fail on a bad
   filesystem.
+
+## 6. Action-side: an atomic, ABA-gated shoulder-tap (interrupt-and-flush trigger)
+
+Section 4 is the *observation* side — it lets an external watcher see what
+happened to a queued message. This is the *action* side: a race-free way for
+that watcher to make codex flush its already-queued steers into one fresh merged
+turn **right now**, instead of waiting for the next tool-call boundary.
+
+Upstream, this flush only happens when the user presses the interrupt key (Esc)
+in the TUI while steers are parked: codex interrupts the running turn and
+resubmits the parked steers as one merged, committed turn. There is no way to
+trigger it from outside the process.
+
+### The control file
+
+The patched binary watches an append-only control file at
+`$CODEX_HOME/shoulder_tap_atomic.jsonl`, one JSON object per line:
+
+```json
+{"target_turn_id": "<id>"}
+```
+
+- `target_turn_id` is the turn the observer saw running and wants flushed. It
+  carries **no message payload** — the user's messages are already in codex's
+  native steer queue; this only triggers the conditional flush.
+- Lines are appended by the external observer and consumed by codex.
+- **Malformed or blank lines are skipped without effect, and a failed read never
+  crashes the binary.** The watcher is best-effort observation of an intent
+  file, exactly like the ledger in section 4 is best-effort emission.
+
+### The turn-id gate (ABA safety) and atomicity
+
+A bare "is a turn running?" check is not enough: turn N can end and turn N+1
+begin between the observer's read and codex's action (the ABA problem), so a
+stale poke would abort the wrong turn. The gate therefore compares a
+**generation-stamped turn id**, not a boolean.
+
+The `target_turn_id` the observer writes **must be the same id codex compares
+against internally** — the turn id codex already emits to the rollout when a turn
+starts. (The observer reads that id from the transcript; the patch compares
+against the same id, so no separate id-exchange file is needed.)
+
+Required behaviour when a control line is consumed:
+
+- If `target_turn_id` equals the currently live turn id **and** a turn is running
+  **and** at least one steer is parked → run the **same** interrupt-and-flush the
+  Esc keypress runs: the parked steers merge into one fresh turn and each resolves
+  to `queued_committed` in the section-4 ledger.
+- Otherwise — id mismatch, idle, or nothing parked — it is a **no-op**. The
+  steers ride the next turn on their own; nothing is aborted.
+
+**Atomicity is mandatory.** Reading the live turn id and acting on the comparison
+must happen with nothing able to interleave between them — no turn can start or
+complete in the gap. Concretely, the compare-and-trigger runs on the binary's own
+single serial event stage with no suspension point between the read and the
+action. This is the whole correctness guarantee; a design that reads the id, then
+yields, then acts is wrong even if it usually works.
+
+This is deliberately TUI-side only: it reuses the existing Esc interrupt path and
+the section-4 ledger, and adds **no new protocol request or core change**.
 
 ## Testing requirement
 
