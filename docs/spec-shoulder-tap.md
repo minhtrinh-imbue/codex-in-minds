@@ -193,13 +193,18 @@ already in the enqueue record and re-emitting it invites the two to disagree.
 
 > **Companion: the action side.** This document is the *observation* side —
 > reading what happened to a queued message. There is a companion *action* side
-> shipped alongside it: an external, race-free **interrupt-and-flush trigger**.
-> A watcher appends `{"target_turn_id": "<id>"}` to
-> `$CODEX_HOME/shoulder_tap_atomic.jsonl`, and codex — if that turn id still
-> matches the live turn and steers are parked — runs the same Esc flush that
-> merges the parked steers into one committed turn (each resolving to
-> `queued_committed` here). It is ABA-gated on the turn id and atomic; the
-> contract is in
+> shipped alongside it: external, race-free **interrupt-and-flush** and
+> **interrupt-and-retract** triggers on one channel,
+> `$CODEX_HOME/shoulder_tap_atomic.jsonl`. A watcher appends
+> `{"target_turn_id": "<id>"}` and codex — if that turn id still matches the
+> live turn and steers are parked — runs the same Esc flush that merges the
+> parked steers into one committed turn (each resolving to `queued_committed`
+> here). Or it appends `{"retract_turn_id": "<id>"}` and codex — if the id
+> still matches the live turn, parked steers or not — interrupts the turn and
+> discards the parked input (each parked steer resolving to `queued_retracted`
+> here) instead of restoring it into its own composer; the watcher hands the
+> mirrored text back in *its* composer. Both are ABA-gated on the turn id and
+> atomic; the contract is in
 > [VERSION-AGNOSTIC-SEMANTIC-SPECIFICATIONS.md](../VERSION-AGNOSTIC-SEMANTIC-SPECIFICATIONS.md)
 > §6, and the design reasoning in the minds workspace's
 > `docs/design/shoulder_tap_atomic.md`.

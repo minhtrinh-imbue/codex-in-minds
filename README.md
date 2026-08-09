@@ -118,8 +118,8 @@ branch.
 # it embeds V8 and is left alone, which is what keeps this patch cheap to carry.
 codex_patch_arch="$(dpkg --print-architecture)"
 case "${codex_patch_arch}" in
-    arm64) codex_patch_sha256="79c2b918bbee821b7b34e82bcb4aaa44fda83aa0d1e4fcdf1ebeacf560569f62" ;;
-    amd64) codex_patch_sha256="df58a4ebc53b6d446822b755ad38fafeee585e959ad0a84d949205b13a27c2f1" ;;
+    arm64) codex_patch_sha256="25486fbc797e60d2ef9103a0c9d6ed7b22328f55ae371faecd62307c75e9d9e6" ;;
+    amd64) codex_patch_sha256="17b34c09fe2937df29fe2b27d16bf1497fa74f2cb129e9db1ebaf05ee4afe227" ;;
     *) echo "Unsupported architecture for patched codex: ${codex_patch_arch}" >&2; exit 1 ;;
 esac
 # npm nests the platform subpackage, and the exact path differs between npm

@@ -180,34 +180,52 @@ the launch values, not what changed mid-session.
 - The write is best-effort: a settings refresh must never fail on a bad
   filesystem.
 
-## 6. Action-side: an atomic, ABA-gated shoulder-tap (interrupt-and-flush trigger)
+## 6. Action-side: an atomic, ABA-gated shoulder-tap (interrupt-and-flush, and interrupt-and-retract)
 
 Section 4 is the *observation* side — it lets an external watcher see what
 happened to a queued message. This is the *action* side: a race-free way for
-that watcher to make codex flush its already-queued steers into one fresh merged
-turn **right now**, instead of waiting for the next tool-call boundary.
+that watcher to make codex act on its already-queued steers **right now**. Two
+intents share one channel:
 
-Upstream, this flush only happens when the user presses the interrupt key (Esc)
+- **Flush**: merge the queued steers into one fresh committed turn now, instead
+  of waiting for the next tool-call boundary.
+- **Retract**: interrupt the running turn and *take the queued input back out* —
+  the stop-button semantics. The observer has already mirrored the queued text
+  and returns it to the user in its own composer; codex must not also restore it
+  into its own input box.
+
+Upstream, the flush only happens when the user presses the interrupt key (Esc)
 in the TUI while steers are parked: codex interrupts the running turn and
-resubmits the parked steers as one merged, committed turn. There is no way to
-trigger it from outside the process.
+resubmits the parked steers as one merged, committed turn. A plain interrupt
+drains parked steers back into codex's own composer. Neither can be triggered
+from outside the process.
 
 ### The control file
 
 The patched binary watches an append-only control file at
-`$CODEX_HOME/shoulder_tap_atomic.jsonl`, one JSON object per line:
+`$CODEX_HOME/shoulder_tap_atomic.jsonl`, one JSON object per line, in one of
+two shapes:
 
 ```json
 {"target_turn_id": "<id>"}
+{"retract_turn_id": "<id>"}
 ```
 
-- `target_turn_id` is the turn the observer saw running and wants flushed. It
-  carries **no message payload** — the user's messages are already in codex's
-  native steer queue; this only triggers the conditional flush.
+- The id is the turn the observer saw running and wants flushed
+  (`target_turn_id`) or aborted-and-retracted (`retract_turn_id`). Both carry
+  **no message payload** — the user's messages are already in codex's native
+  steer queue; the line only triggers the conditional action.
 - Lines are appended by the external observer and consumed by codex.
 - **Malformed or blank lines are skipped without effect, and a failed read never
   crashes the binary.** The watcher is best-effort observation of an intent
   file, exactly like the ledger in section 4 is best-effort emission.
+- **The retract intent must be a distinct key, not a mode field on the flush
+  line.** The parser tolerates extra fields, so a binary from before the
+  retract existed would read a flush line with a mode marker as a plain flush —
+  committing the very messages the observer asked back. A distinct key makes an
+  old binary skip the line as malformed, which fails safe (the turn keeps
+  running; the observer self-heals on the next process start). A line naming
+  both keys is ambiguous and must be skipped.
 
 ### The turn-id gate (ABA safety) and atomicity
 
@@ -216,19 +234,29 @@ begin between the observer's read and codex's action (the ABA problem), so a
 stale poke would abort the wrong turn. The gate therefore compares a
 **generation-stamped turn id**, not a boolean.
 
-The `target_turn_id` the observer writes **must be the same id codex compares
-against internally** — the turn id codex already emits to the rollout when a turn
-starts. (The observer reads that id from the transcript; the patch compares
-against the same id, so no separate id-exchange file is needed.)
+The turn id the observer writes — whichever intent carries it — **must be the
+same id codex compares against internally**: the turn id codex already emits to
+the rollout when a turn starts. (The observer reads that id from the
+transcript; the patch compares against the same id, so no separate id-exchange
+file is needed.)
 
 Required behaviour when a control line is consumed:
 
-- If `target_turn_id` equals the currently live turn id **and** a turn is running
-  **and** at least one steer is parked → run the **same** interrupt-and-flush the
-  Esc keypress runs: the parked steers merge into one fresh turn and each resolves
-  to `queued_committed` in the section-4 ledger.
-- Otherwise — id mismatch, idle, or nothing parked — it is a **no-op**. The
-  steers ride the next turn on their own; nothing is aborted.
+- **Flush** — if `target_turn_id` equals the currently live turn id **and** a
+  turn is running **and** at least one steer is parked → run the **same**
+  interrupt-and-flush the Esc keypress runs: the parked steers merge into one
+  fresh turn and each resolves to `queued_committed` in the section-4 ledger.
+- **Retract** — if `retract_turn_id` equals the currently live turn id **and**
+  a turn is running → interrupt the turn and **discard** every entry the
+  interrupt would otherwise restore into codex's composer: parked steers (each
+  still resolving to `queued_retracted` in the section-4 ledger), steers the
+  core already bounced, and input queued behind a busy composer. Parked steers
+  are **not** required — a matching live turn with an empty queue is a pure
+  turn-abort, which is exactly what an empty-queue stop needs. The user's
+  in-progress composer draft is left untouched, and the TUI's own interrupt
+  paths (Esc, Ctrl-C) keep their upstream restore behaviour.
+- Otherwise — id mismatch, idle, or (for the flush only) nothing parked — it is
+  a **no-op**. The steers ride the next turn on their own; nothing is aborted.
 
 **Atomicity is mandatory.** Reading the live turn id and acting on the comparison
 must happen with nothing able to interleave between them — no turn can start or
