@@ -2715,10 +2715,10 @@ index 7338673..87a51dc 100644
      }
  }
 diff --git a/codex-rs/tui/src/chatwidget/settings.rs b/codex-rs/tui/src/chatwidget/settings.rs
-index 58fe920..560da41 100644
+index 58fe920..93690b7 100644
 --- a/codex-rs/tui/src/chatwidget/settings.rs
 +++ b/codex-rs/tui/src/chatwidget/settings.rs
-@@ -473,6 +473,52 @@ impl ChatWidget {
+@@ -473,6 +473,58 @@ impl ChatWidget {
          let effort = self.effective_reasoning_effort();
          self.bottom_pane
              .set_active_reasoning_effort(effort.as_ref());
@@ -2741,23 +2741,29 @@ index 58fe920..560da41 100644
 +    /// `thread_settings_applied` records cannot serve this purpose: a fresh
 +    /// rollout after `codex resume` may not carry one.
 +    ///
-+    /// Field names and encodings mirror codex's own thread-settings wire values
-+    /// (effort via `ReasoningEffortConfig::as_str`, tier as its raw request
-+    /// value, e.g. "priority"), with unset fields omitted. Written atomically;
-+    /// best-effort, because a settings refresh must never fail on a bad
-+    /// filesystem.
++    /// The schema is Minds' harness-uniform contract -- `{"model", "effort",
++    /// "fast"}`, with `effort` null when the model has none (encoded via
++    /// `ReasoningEffortConfig::as_str`) and `fast` derived here from the
++    /// request service tier (`"priority"` == fast), since only codex knows its
++    /// tier semantics. Written atomically; best-effort, because a settings
++    /// refresh must never fail on a bad filesystem.
 +    pub(super) fn write_model_state_file(&self) {
 +        let mut state = serde_json::Map::new();
 +        state.insert(
 +            "model".to_string(),
 +            self.effective_collaboration_mode().model().into(),
 +        );
-+        if let Some(effort) = self.effective_reasoning_effort() {
-+            state.insert("reasoning_effort".to_string(), effort.as_str().into());
-+        }
-+        if let Some(service_tier) = self.current_service_tier() {
-+            state.insert("service_tier".to_string(), service_tier.into());
-+        }
++        state.insert(
++            "effort".to_string(),
++            match self.effective_reasoning_effort() {
++                Some(effort) => effort.as_str().into(),
++                None => serde_json::Value::Null,
++            },
++        );
++        state.insert(
++            "fast".to_string(),
++            (self.current_service_tier() == Some("priority")).into(),
++        );
 +        let contents = serde_json::Value::Object(state).to_string();
 +        if let Err(err) = codex_utils_path::write_atomically(
 +            self.config
@@ -2934,10 +2940,10 @@ index f466978..1c408a5 100644
  
 diff --git a/codex-rs/tui/src/chatwidget/tests/minds_queue_ledger.rs b/codex-rs/tui/src/chatwidget/tests/minds_queue_ledger.rs
 new file mode 100644
-index 0000000..4e3e0d2
+index 0000000..531d560
 --- /dev/null
 +++ b/codex-rs/tui/src/chatwidget/tests/minds_queue_ledger.rs
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,162 @@
 +//! Integration checks for the queued-input ledger emit sites: a mid-turn
 +//! submit writes `queued_input` and threads the same id into the turn's
 +//! `client_user_message_id`; an interrupt resolves parked steers to
@@ -3083,6 +3089,14 @@ index 0000000..4e3e0d2
 +    assert_eq!(
 +        state["model"].as_str().expect("model recorded"),
 +        chat.effective_collaboration_mode().model()
++    );
++    // Harness-uniform schema: effort and fast are always present (effort may be
++    // null; fast is a bool derived from the "priority" service tier).
++    assert!(state.get("effort").is_some(), "effort key present");
++    assert!(state["fast"].is_boolean(), "fast recorded as bool");
++    assert_eq!(
++        state["fast"].as_bool(),
++        Some(chat.current_service_tier() == Some("priority"))
 +    );
 +
 +    // Tier mutations that bypass refresh_model_display (fast-mode feature

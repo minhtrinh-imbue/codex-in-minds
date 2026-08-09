@@ -156,10 +156,12 @@ were already there.
 ## 5. The effective model is mirrored to disk
 
 Every model or effort change, and every service-tier change, writes
-`$CODEX_HOME/minds_model_state.json` **atomically**:
+`$CODEX_HOME/minds_model_state.json` **atomically**, in Minds'
+harness-uniform schema (`effort` is null when the model has none; `fast` is
+derived from the request service tier, `"priority"` == fast):
 
 ```json
-{"model":"gpt-5.4","reasoning_effort":"high","service_tier":"priority"}
+{"model":"gpt-5.4","effort":"high","fast":true}
 ```
 
 This must cover **framework-initiated changes, not just `/model` and `/fast`**:
@@ -169,10 +171,12 @@ all land in the file. So an external watcher can answer "what is codex actually
 running right now" without scraping the status line — `config.toml` only knows
 the launch values, not what changed mid-session.
 
-- Unset fields are omitted.
+- All three keys are always present: `effort` is `null` when the model has no
+  reasoning effort, and `fast` is always a boolean.
 - **The file exists as soon as the session opens, before any turn runs.**
-- Field names and encodings mirror codex's own thread-settings wire values (so
-  the tier appears as its raw request value, e.g. `"priority"`).
+- The model id and effort strings mirror codex's own thread-settings wire
+  values; the tier-to-`fast` mapping happens here because only codex knows its
+  tier semantics.
 - The write is best-effort: a settings refresh must never fail on a bad
   filesystem.
 
