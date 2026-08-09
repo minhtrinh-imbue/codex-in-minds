@@ -188,9 +188,9 @@ blocking only the name you listed leaves a working back door:
 |---|---|---|
 | `/exit` | **`/quit`** | `SlashCommand::Quit \| SlashCommand::Exit => "exit Codex"` (`slash_command.rs:97`) |
 | `/side` | **`/btw`** | `SlashCommand::Side \| SlashCommand::Btw => "start a side conversation in an ephemeral fork"` (`:124`) |
-| `/agent` | **`/subagents`** | `SlashCommand::Agent \| SlashCommand::MultiAgents => "switch the active agent thread"` (`:123`) |
 
-Recommend blocking all three. Otherwise the lockdown is cosmetic for those.
+Recommend blocking both. Otherwise the lockdown is cosmetic for those. (The
+subagent commands `/agent` / `/subagents` are deliberately **not** withheld.)
 
 ### Also worth considering
 
@@ -302,8 +302,9 @@ not in the code, it is in whether the blocked list is the right list.
 
 ## Open questions
 
-1. Block `/quit`, `/btw`, `/subagents` too? (Recommend yes — otherwise the
-   lockdown is cosmetic for exit, side, and agent.)
+1. Block `/quit`, `/btw` too? (Resolved: yes — otherwise the lockdown is
+   cosmetic for exit and side. The subagent commands `/agent` / `/subagents` are
+   deliberately left reachable.)
 2. Block `/resume`? (Recommend yes.)
 3. Should the `Ctrl` fast-mode keybinding be removed alongside `/fast on|off`?
    (Recommend leaving it; it is discoverable and reversible.)
